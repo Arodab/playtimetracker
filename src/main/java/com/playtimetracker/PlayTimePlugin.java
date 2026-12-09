@@ -58,6 +58,13 @@ public class PlayTimePlugin extends Plugin
 	private static final String RESET_COMMAND = "resetplaytime";
 	/** Chat command that reports exactly when the tracked day rolls over: {@code ::playtimedebug}. */
 	private static final String DEBUG_COMMAND = "playtimedebug";
+	/** Chat command to fold an old character's file into this one: {@code ::playtimemerge Old Name}. */
+	private static final String MERGE_COMMAND = "playtimemerge";
+	/**
+	 * The Jagex account id this file belongs to, stored in the record's time field. Lets a rename
+	 * be followed: the name changes, this does not. Written only for Jagex-account logins.
+	 */
+	public static final String ACCOUNT_HASH_KEY = "ACCOUNTHASH";
 
 	// e.g. "Time Played: 1378 days, 14 hours"
 	private static final Pattern TIME_PLAYED_PATTERN =
@@ -90,6 +97,8 @@ public class PlayTimePlugin extends Plugin
 	// When this client last saw the date key change, and what it changed from. Null until seen.
 	private ZonedDateTime lastRolloverAt = null;
 	private String lastRolloverFrom = null;
+	/** Old character name a rename was just followed from, pending one chat message. */
+	private String renamedFrom = null;
 	/** Wall clock at the moment we left LOGGED_IN for a login or an in-session load, else 0. */
 	private long gapStartMs = 0;
 	/** Ticks owed for that gap, credited on the first tick once records are loaded. */
@@ -432,6 +441,23 @@ public class PlayTimePlugin extends Plugin
 		}
 		rec.setTime(rec.getTime() + 1);
 
+		if (recordTicks(ACCOUNT_HASH_KEY) == 0)
+		{
+			// Keep trying until it takes: the hash can still be unset on the first tick after
+			// login, and stamping only at load time would leave the file permanently unlinked,
+			// so a later rename could not be followed. A real hash is never 0, so this stops.
+			stampAccountHash();
+		}
+
+		if (renamedFrom != null)
+		{
+			// Said here rather than during the load: the chatbox is not built yet on the tick the
+			// character appears, so a message sent then is dropped.
+			addGameMessage("Play Time Tracker: carried your play time over from \""
+					+ renamedFrom + "\" after the name change.");
+			renamedFrom = null;
+		}
+
 		if (pendingGapTicks > 0)
 		{
 			// Time spent logging in or loading, now that there is a record to bill it to.
@@ -513,6 +539,7 @@ public class PlayTimePlugin extends Plugin
 		records.clear();
 		record = null;
 		totalTicks = 0;
+		adoptRenamedFile(player);
 		writer.setPlayerUsername(player);
 		ArrayList<PlayTimeRecord> recs = writer.loadPlayTimeRecords();
 		for (PlayTimeRecord rec : recs) {
@@ -520,8 +547,10 @@ public class PlayTimePlugin extends Plugin
 				continue;
 			}
 			records.put(rec.getDate(), rec);
-			// PREINSTALL / GAMETOTAL are reference markers, not part of the running total.
-			if (!PRE_INSTALL_KEY.equals(rec.getDate()) && !GAME_TOTAL_KEY.equals(rec.getDate())) {
+			// PREINSTALL / GAMETOTAL are reference markers and ACCOUNTHASH is an account id, not a
+			// duration — none of them belong in the running total. OLD does: it is the baseline.
+			if (!PRE_INSTALL_KEY.equals(rec.getDate()) && !GAME_TOTAL_KEY.equals(rec.getDate())
+					&& !ACCOUNT_HASH_KEY.equals(rec.getDate())) {
 				totalTicks += rec.getTime();
 			}
 		}
@@ -535,17 +564,163 @@ public class PlayTimePlugin extends Plugin
 			log.debug("Play Time Tracker: {} had OLD without PREINSTALL (migrated file); seeded PREINSTALL={}",
 					debugName(player), recordTicks(PRE_INSTALL_KEY));
 		}
+		stampAccountHash();
 		currentPlayer = player;
 		loadedData = true;
 		log.debug("Play Time Tracker: loadDataFor({}) read {} records, tracked={}, keys={}",
 				debugName(player), recs.size(), getTrackedTicks(), records.keySet());
 	}
 
-	public void saveData() {
-		if (!loadedData) {
+	/** Records which account this file belongs to, so a later rename can be followed back to it. */
+	private void stampAccountHash() {
+		final long hash = client.getAccountHash();
+		if (hash == -1 || hash == 0) {
+			// Not a Jagex-account login; nothing stable to record.
 			return;
 		}
-		writer.writePlayTimeFile(new ArrayList<>(records.values()));
+		if (recordTicks(ACCOUNT_HASH_KEY) != hash) {
+			setSpecialRecord(ACCOUNT_HASH_KEY, hash);
+		}
+	}
+
+	/**
+	 * Carries a character's history across a name change.
+	 *
+	 * <p>Files are named after the character, so renaming leaves the old history orphaned under
+	 * the old name and the plugin starts from zero — which reads as a reset. The game offers no
+	 * way to ask what this account used to be called ({@code getPrevName()} covers friends and
+	 * ignores only), so the link is the account hash stamped into each file: if no file exists
+	 * for the current name but another file claims this account, that file is this character.
+	 *
+	 * <p>Only runs when the current name has no file at all. A name that already has history is
+	 * never touched, so this cannot merge two characters together.
+	 */
+	private void adoptRenamedFile(String player) {
+		final long hash = client.getAccountHash();
+		if (hash == -1 || hash == 0 || writer.fileExistsFor(player)) {
+			return;
+		}
+		final String oldName = writer.findNameByAccountHash(hash, player);
+		if (oldName == null) {
+			return;
+		}
+
+		// A plain rename: the file becomes this character's, and the normal load below reads it.
+		// No copy, no write path that lastLoadIncomplete could block, nothing to half-apply.
+		if (writer.renameFileTo(oldName, player)) {
+			log.info("Play Time Tracker: {} is {} renamed (account hash matches); carried the file over",
+					debugName(player), debugName(oldName));
+			renamedFrom = oldName;
+		}
+	}
+
+	/**
+	 * {@code ::playtimemerge Old Name} folds another character's file into this one. For renames
+	 * that happened before the account hash was being recorded, where nothing links the two files.
+	 */
+	private void mergePlayTimeFrom(String oldName) {
+		if (!loadedData || currentPlayer == null) {
+			addGameMessage("Play Time Tracker: log in first.");
+			return;
+		}
+		if (oldName.equalsIgnoreCase(currentPlayer)) {
+			addGameMessage("Play Time Tracker: that is the character you are on.");
+			return;
+		}
+		if (!writer.fileExistsFor(oldName)) {
+			addGameMessage("Play Time Tracker: no saved time found for \"" + oldName + "\".");
+			return;
+		}
+
+		final ArrayList<PlayTimeRecord> old = writer.loadRecordsFor(oldName);
+		final long[] merged = mergeDailyRecords(old);
+		final int days = (int) merged[0];
+		final long added = merged[1];
+
+		if (days == 0) {
+			addGameMessage("Play Time Tracker: \"" + oldName + "\" had no daily records to merge.");
+			return;
+		}
+
+		// An earlier PREINSTALL means tracking started earlier; keep the earliest so off-client
+		// time is still measured from the real beginning.
+		final long theirPreInstall = specialFrom(old, PRE_INSTALL_KEY);
+		if (theirPreInstall > 0
+				&& (recordTicks(PRE_INSTALL_KEY) == 0 || theirPreInstall < recordTicks(PRE_INSTALL_KEY))) {
+			setSpecialRecord(PRE_INSTALL_KEY, theirPreInstall);
+		}
+		// Force a fresh baseline read: the tracked sum just grew, so the old one is stale.
+		records.remove(GAME_TOTAL_KEY);
+		pendingSummaryRead = true;
+		summaryReadTries = LOGIN_READ_TRIES;
+
+		record = null;
+		totalTicks = getTrackedTicks() + recordTicks(EXTERNAL_TIME_KEY);
+
+		if (!saveData()) {
+			// The write was refused — most likely this character's own file read back damaged, so
+			// writing would overwrite what survived. Put the merge back rather than archive the
+			// source: otherwise the history would be gone from memory and from disk.
+			log.warn("Play Time Tracker: merge of {} could not be saved; discarding it",
+					debugName(oldName));
+			loadDataFor(currentPlayer);
+			addGameMessage("Play Time Tracker: could not save the merge, so nothing was changed. "
+					+ "This character's own file could not be read cleanly - check the client log.");
+			return;
+		}
+		writer.archiveFile(oldName, "merged-" + System.currentTimeMillis());
+
+		log.info("Play Time Tracker: merged {} days ({} ticks) from {} into {}",
+				days, added, debugName(oldName), debugName(currentPlayer));
+		addGameMessage("Play Time Tracker: merged " + days + " day" + (days == 1 ? "" : "s")
+				+ " (" + formatTicks(added) + ") from \"" + oldName + "\". Its file was kept as a backup.");
+	}
+
+	/**
+	 * Folds another file's dated records into the loaded ones. Returns {days merged, ticks added}.
+	 *
+	 * <p>Separated from the command so the arithmetic can be exercised without a client: it is
+	 * the part that silently inflates someone's history if it is wrong.
+	 */
+	long[] mergeDailyRecords(ArrayList<PlayTimeRecord> old) {
+		int days = 0;
+		long added = 0;
+		for (PlayTimeRecord rec : old) {
+			if (rec == null || rec.getDate() == null || isSpecialKey(rec.getDate())
+					|| parseDate(rec.getDate()) == null || rec.getTime() <= 0) {
+				// Baselines describe the other file's own reconciliation with the game total and
+				// do not transfer; this character's OLD/GAMETOTAL re-sync on the next read.
+				continue;
+			}
+			final PlayTimeRecord mine = records.get(rec.getDate());
+			if (mine == null) {
+				records.put(rec.getDate(), new PlayTimeRecord(rec.getDate(), rec.getTime()));
+			} else {
+				// Same calendar day in both files: one account, so the day's play is the sum.
+				mine.setTime(mine.getTime() + rec.getTime());
+			}
+			days++;
+			added += rec.getTime();
+		}
+		return new long[]{days, added};
+	}
+
+	private static long specialFrom(ArrayList<PlayTimeRecord> recs, String key) {
+		for (PlayTimeRecord r : recs) {
+			if (r != null && key.equals(r.getDate())) {
+				return r.getTime();
+			}
+		}
+		return 0;
+	}
+
+	/** @return true if the records actually reached disk. Callers that then discard the source
+	 * of those records — the merge does — must check it. */
+	public boolean saveData() {
+		if (!loadedData) {
+			return false;
+		}
+		return writer.writePlayTimeFile(new ArrayList<>(records.values()));
 	}
 
 	@Subscribe
@@ -630,6 +805,18 @@ public class PlayTimePlugin extends Plugin
 		if (DEBUG_COMMAND.equalsIgnoreCase(event.getCommand()))
 		{
 			printDayBoundaryDebug();
+			return;
+		}
+		if (MERGE_COMMAND.equalsIgnoreCase(event.getCommand()))
+		{
+			final String[] merge = event.getArguments();
+			if (merge == null || merge.length == 0)
+			{
+				addGameMessage("Play Time Tracker: type ::" + MERGE_COMMAND
+						+ " followed by the old character name, e.g. ::" + MERGE_COMMAND + " Old Name");
+				return;
+			}
+			mergePlayTimeFrom(String.join(" ", merge).trim());
 			return;
 		}
 		if (!RESET_COMMAND.equalsIgnoreCase(event.getCommand()))
@@ -876,7 +1063,8 @@ public class PlayTimePlugin extends Plugin
 
 	private static boolean isSpecialKey(String date)
 	{
-		return EXTERNAL_TIME_KEY.equals(date) || PRE_INSTALL_KEY.equals(date) || GAME_TOTAL_KEY.equals(date);
+		return EXTERNAL_TIME_KEY.equals(date) || PRE_INSTALL_KEY.equals(date)
+				|| GAME_TOTAL_KEY.equals(date) || ACCOUNT_HASH_KEY.equals(date);
 	}
 
 	/** CSV of per-day play time (excludes the special baseline records), sorted by date ascending. */

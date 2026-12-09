@@ -70,3 +70,10 @@ tasks.register('externalNoise', JavaExec) {
 	classpath = sourceSets.test.runtimeClasspath
 	getMainClass().set('com.playtimetracker.ExternalNoise')
 }
+
+// Checks the name-change merge arithmetic without a client. Test-only.
+tasks.register('mergeCheck', JavaExec) {
+	dependsOn 'testClasses'
+	classpath = sourceSets.test.runtimeClasspath
+	getMainClass().set('com.playtimetracker.MergeCheck')
+}

@@ -149,6 +149,161 @@ public class TimeRecordWriter {
         }
     }
 
+    /**
+     * Parses one file, tolerating damage. Used both for the character being tracked and for
+     * scanning other characters' files, so it must not touch {@link #lastLoadIncomplete} or
+     * quarantine anything — the caller decides what a bad read means.
+     */
+    private ArrayList<PlayTimeRecord> readRecords(final File file)
+    {
+        final ArrayList<PlayTimeRecord> data = new ArrayList<>();
+        if (!file.isFile())
+        {
+            return data;
+        }
+        try (final BufferedReader br = new BufferedReader(new FileReader(file)))
+        {
+            String line;
+            while ((line = br.readLine()) != null)
+            {
+                if (line.isEmpty())
+                {
+                    continue;
+                }
+                try
+                {
+                    final PlayTimeRecord r = RuneLiteAPI.GSON.fromJson(line, PlayTimeRecord.class);
+                    if (r != null)
+                    {
+                        data.add(r);
+                    }
+                }
+                catch (RuntimeException ignored)
+                {
+                    // Damaged line; the caller's own read reports it.
+                }
+            }
+        }
+        catch (IOException e)
+        {
+            log.debug("Play Time Tracker: could not scan {}: {}", file.getName(), e.getMessage());
+        }
+        return data;
+    }
+
+    /** The character name a file belongs to, i.e. its name without the extension. */
+    private static String nameOf(final File file)
+    {
+        final String n = file.getName();
+        return n.substring(0, n.length() - FILE_EXTENSION.length());
+    }
+
+    /**
+     * Finds the character whose file carries this account hash, ignoring {@code exceptName}.
+     *
+     * <p>This is how a rename is spotted. The game gives no way to ask "what was I called
+     * before" — {@code getPrevName()} is friends-and-ignores only and {@code Player} does not
+     * have it — so the account hash written into each file is the only durable link between an
+     * old name and a new one.
+     *
+     * @return the old character name, or null if no other file claims this account
+     */
+    public synchronized String findNameByAccountHash(final long accountHash, final String exceptName)
+    {
+        if (accountHash == -1 || accountHash == 0)
+        {
+            // Not a Jagex-account login, so there is nothing stable to match on.
+            return null;
+        }
+        final File[] files = PLAY_TIME_DIR.listFiles((d, n) -> n.endsWith(FILE_EXTENSION));
+        if (files == null)
+        {
+            return null;
+        }
+        // Filenames are sanitised, so the name to skip must be too or it will never match.
+        final String skip = sanitize(exceptName).trim();
+        for (final File f : files)
+        {
+            final String candidate = nameOf(f);
+            if (candidate.isEmpty() || candidate.equals(skip))
+            {
+                continue;
+            }
+            for (final PlayTimeRecord r : readRecords(f))
+            {
+                if (r != null && PlayTimePlugin.ACCOUNT_HASH_KEY.equals(r.getDate())
+                    && r.getTime() == accountHash)
+                {
+                    return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Renames a character's file. Used to follow an account through a name change: the history
+     * simply becomes the new character's, with no copy and no write path to half-apply.
+     */
+    public synchronized boolean renameFileTo(final String fromName, final String toName)
+    {
+        final File from = new File(PLAY_TIME_DIR, sanitize(fromName).trim() + FILE_EXTENSION);
+        final File to = new File(PLAY_TIME_DIR, sanitize(toName).trim() + FILE_EXTENSION);
+        if (!from.isFile() || to.exists())
+        {
+            return false;
+        }
+        try
+        {
+            Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            log.info("Play Time Tracker: renamed {} to {}", from.getName(), to.getName());
+            return true;
+        }
+        catch (IOException e)
+        {
+            log.warn("Play Time Tracker: could not rename {} to {}: {}",
+                from.getName(), to.getName(), e.getMessage());
+            return false;
+        }
+    }
+
+    /** Reads another character's file without disturbing the one currently loaded. */
+    public synchronized ArrayList<PlayTimeRecord> loadRecordsFor(final String name)
+    {
+        return readRecords(new File(PLAY_TIME_DIR, sanitize(name).trim() + FILE_EXTENSION));
+    }
+
+    /** True if a file exists for this character name. */
+    public synchronized boolean fileExistsFor(final String name)
+    {
+        return new File(PLAY_TIME_DIR, sanitize(name).trim() + FILE_EXTENSION).isFile();
+    }
+
+    /**
+     * Moves a character's file aside after its records have been merged elsewhere, so the same
+     * history cannot be adopted twice. Keeps the data rather than deleting it.
+     */
+    public synchronized boolean archiveFile(final String name, final String suffix)
+    {
+        final File from = new File(PLAY_TIME_DIR, sanitize(name).trim() + FILE_EXTENSION);
+        if (!from.isFile())
+        {
+            return false;
+        }
+        final File to = new File(PLAY_TIME_DIR, from.getName() + "." + suffix);
+        try
+        {
+            Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            log.info("Play Time Tracker: archived {} as {}", from.getName(), to.getName());
+            return true;
+        }
+        catch (IOException e)
+        {
+            log.warn("Play Time Tracker: could not archive {}: {}", from.getName(), e.getMessage());
+            return false;
+        }
+    }
+
     public synchronized boolean writePlayTimeFile(final ArrayList<PlayTimeRecord> times)
     {
         if (playerName == null || playerName.isEmpty()) {
